@@ -1,0 +1,4 @@
+.env
+custom-osave/storage/invoices_pdf/*.pdf
+custom-osave/storage/logs/*.log
+weberp-core/companies/*/logs/*

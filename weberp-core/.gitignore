@@ -1,0 +1,38 @@
+# ignore IDE scaffolding
+## NetBeans
+/nbproject/
+
+## Jetbrains
+/.idea/
+
+## VSCode
+/.vscode/launch.json
+
+# ignore tooling
+## Windows / WSL
+Thumbs.db
+.DS_Store
+*:Zone.Identifier
+## Copilot for GitHub
+/.github/copilot-instructions*
+
+## fonts created JIT by DOMPDF
+/vendor/dompdf/dompdf/lib/fonts/*.json
+
+## phpunit config and phpunit cache (per-developer) 
+/.phpunit.result.cache
+/phpunit.xml
+
+## .git/ in composer-installed projects (created by git clone not zipball)
+/vendor/phplot/phplot/.git/
+
+## other
+KLConfig/
+
+# DO NOT EVER distribute the local config.php to avoid accidential disclosure
+#   of database or other credentials (only config.distrib.php is distributed)
+/config.php
+
+# ignore everything in companies/ except weberpdemo/
+/companies/*
+!/companies/weberpdemo

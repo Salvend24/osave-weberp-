@@ -1,0 +1,177 @@
+<?php
+
+require(__DIR__ . '/includes/session.php');
+
+include_once(__DIR__ . '/includes/DomPDFGeneralFunctions.php');
+include(__DIR__ . '/includes/UIGeneralFunctions.php');
+include(__DIR__ . '/includes/SQL_CommonFunctions.php');
+
+if (isset($_POST['PrintPDF'])
+	or isset($_POST['View'])
+	and isset($_POST['FromCriteria'])
+	and mb_strlen($_POST['FromCriteria']) >= 1
+	and isset($_POST['ToCriteria'])
+	and mb_strlen($_POST['ToCriteria']) >= 1) {
+
+	$Title = __('Supplier Balance Listing');
+	$Subject = __('Supplier Balances');
+	$PeriodEndDate = EndDateSQLFromPeriodNo($_POST['PeriodEnd']);
+
+	// Start building HTML
+	$HTML = '';
+	if (isset($_POST['PrintPDF'])) {
+		$HTML .= '<html>
+					<head>';
+		$HTML .= '<link href="css/reports.css" rel="stylesheet" type="text/css" />
+				<div class="footer fixed-section">
+					<div class="right">
+						<span class="page-number">Page </span>
+					</div>
+				</div>';
+	}
+
+	$SQL = "SELECT suppliers.supplierid,
+					suppliers.suppname,
+					currencies.currency,
+					currencies.decimalplaces AS currdecimalplaces,
+					SUM(supptrans.balance) AS fxbalance,
+					SUM(CASE WHEN supptrans.trandate > '" . $PeriodEndDate . "' THEN
+						supptrans.ovamount + supptrans.ovgst ELSE 0 END) AS fxafterdatetrans
+			FROM suppliers
+			INNER JOIN currencies
+				ON suppliers.currcode = currencies.currabrev
+			INNER JOIN supptrans
+				ON suppliers.supplierid = supptrans.supplierno
+			WHERE suppliers.supplierid >= '" . $_POST['FromCriteria'] . "'
+				AND suppliers.supplierid <= '" . $_POST['ToCriteria'] . "'
+			GROUP BY suppliers.supplierid,
+				suppliers.suppname,
+				currencies.currency,
+				currencies.decimalplaces";
+
+	$ErrMsg = __('The Supplier details could not be retrieved');
+	$SupplierResult = DB_query($SQL, $ErrMsg);
+
+	if (DB_num_rows($SupplierResult) == 0) {
+		$Title = __('Supplier Balances - Problem Report');
+		include(__DIR__ . '/includes/header.php');
+		prnMsg(__('There are no supplier balances to list'), 'error');
+		echo '<br /><a href="' . $RootPath . '/index.php">' . __('Back to the menu') . '</a>';
+		include(__DIR__ . '/includes/footer.php');
+		exit();
+	}
+
+	// Table header
+	$HTML .= '<meta name="author" content="WebERP " . $Version">
+					<meta name="Creator" content="webERP https://www.weberp.org">
+				</head>
+				<body>
+				<div class="centre" id="ReportHeader">
+					' . $_SESSION['CompanyRecord']['coyname'] . '<br />
+					' . __('Supplier Balance Listing at end of') . ' ' . ConvertSQLDate($PeriodEndDate) . '<br />
+					' . __('Printed on') . ': ' . date($_SESSION['DefaultDateFormat']) . '<br />
+				</div><table>
+		<thead>
+			<tr>
+				<th>' . __('Supplier Code & Name') . '</th>
+				<th>' . __('FX Balance') . '</th>
+				<th>' . __('Currency') . '</th>
+			</tr>
+		</thead>
+		<tbody>';
+
+	$TotBal = 0;
+
+	while ($SupplierBalances = DB_fetch_array($SupplierResult)) {
+
+		$FXBalance = $SupplierBalances['fxbalance'] - $SupplierBalances['fxafterdatetrans'];
+
+		if (ABS($FXBalance) > CurrencyTolerance($SupplierBalances['currency'])) {
+
+			$DisplayFXBalance = locale_number_format($FXBalance, $SupplierBalances['currdecimalplaces']);
+
+			$HTML .= '<tr class="striped_row">
+				<td class="left">' . $SupplierBalances['supplierid'] . ' - ' . $SupplierBalances['suppname'] . '</td>
+				<td class="number">' . $DisplayFXBalance . '</td>
+				<td class="left">' . $SupplierBalances['currency'] . '</td>
+			</tr>';
+		}
+	} // end while
+
+	// Total row
+	$HTML .= '<tr class="total_row">
+		<td class="left"><strong></strong></td>
+		<td></td>
+		<td></td>
+	</tr>';
+
+	if (isset($_POST['PrintPDF'])) {
+		$HTML .= '</tbody>
+			</table>';
+	} else {
+		$HTML .= '</tbody>
+				</table>
+				<div class="centre">
+					<form><input type="submit" name="close" value="' . __('Close') . '" onclick="window.close()" /></form>
+				</div>';
+	}
+	$HTML .= '</body>
+		</html>';
+	if (isset($_POST['PrintPDF'])) {
+		// Render the HTML as PDF
+		$PDFContent = CreateNewDomPDF($HTML);
+
+		// Output the generated PDF to Browser
+		$FileName = $_SESSION['DatabaseName'] . '_Supplier_Balances_At_End_Of_' . date('Y-m-d') . '.pdf';
+		SendPDFToBrowser($PDFContent, $FileName);
+	}
+	else {
+		$Title = __('Supplier Balances at end of a given month');
+		include(__DIR__ . '/includes/header.php');
+		echo '<p class="page_title_text"><img src="' . $RootPath . '/css/' . $Theme . '/images/supplier.png" title="' . __('Suppliers') . '" alt="" />' . ' ' . __('Supplier Balances At A Period End') . '</p>';
+		echo $HTML;
+		include(__DIR__ . '/includes/footer.php');
+	}
+
+} else { // Not printing PDF, show input form
+
+	$Title = __('Supplier Balances at end of a given month');
+	$ViewTopic = 'AccountsPayable';
+	$BookMark = '';
+	include(__DIR__ . '/includes/header.php');
+
+	echo '<p class="page_title_text"><img src="' . $RootPath . '/css/' . $Theme . '/images/transactions.png" title="' .
+		__('Supplier Allocations') . '" alt="" />' . ' ' . $Title . '</p>';
+	if (!isset($_POST['FromCriteria'])) {
+		$_POST['FromCriteria'] = '1';
+	}
+	if (!isset($_POST['ToCriteria'])) {
+		$_POST['ToCriteria'] = 'zzzzzz';
+	}
+	if (!isset($_POST['PeriodEnd'])) {
+		$_POST['PeriodEnd'] = GetPeriod(Date($_SESSION['DefaultDateFormat']));
+	}
+
+	echo '<form action="' . htmlspecialchars($_SERVER['PHP_SELF'], ENT_QUOTES, 'UTF-8') . '" method="post" target="_blank">';
+	echo '<input type="hidden" name="FormID" value="' . $_SESSION['FormID'] . '" />';
+
+	echo '<fieldset>
+			<legend>', __('Report Criteria'), '</legend>';
+	echo '<field>
+			<label for="FromCriteria">' . __('From Supplier Code') . ':</label>
+			<input type="text" maxlength="6" size="7" name="FromCriteria" value="' . $_POST['FromCriteria'] . '" />
+		</field>
+		<field>
+			<label for="ToCriteria">' . __('To Supplier Code') . ':</label>
+			<input type="text" maxlength="6" size="7" name="ToCriteria" value="' . $_POST['ToCriteria'] . '" />
+			</field>';
+	echo FieldToSelectOnePeriod('PeriodEnd', $_POST['PeriodEnd'], __('Balances as at end of'), '', '', '', true, false);
+
+	echo '</fieldset>
+			<div class="centre">
+				<input type="submit" name="PrintPDF" value="' . __('Print PDF') . '" />
+			<input type="submit" name="View" title="View Report" value="' . __('View') . '" />
+			</div>';
+	echo '</form>';
+	include(__DIR__ . '/includes/footer.php');
+}
