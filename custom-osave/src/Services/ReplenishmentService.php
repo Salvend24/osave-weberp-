@@ -14,7 +14,8 @@ class ReplenishmentService
     public function __construct(
         private PDO $db,
         private StokRepository $stokRepo,
-        private AuditLogService $auditService
+        private AuditLogService $auditService,
+        private ?JournalBridgeService $journalService = null
     ) {}
 
     public function createTransferFromDc(
@@ -124,6 +125,101 @@ class ReplenishmentService
             ]);
 
             $this->db->commit();
+        } catch (\Throwable $e) {
+            if ($this->db->inTransaction()) {
+                $this->db->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Stock Opname Cabang / DC:
+     * Membandingkan stok sistem dengan hasil hitung fisik aktual.
+     * Jika ada selisih -> update stok_cabang (+ sync osave_core.locstock)
+     * serta otomatis posting jurnal penyesuaian persediaan (PENYESUAIAN) & Audit Log.
+     */
+    public function recordStockOpname(
+        int $branchId,
+        int $userId,
+        int $productId,
+        int $aktualKarton,
+        int $aktualPcs,
+        string $catatan = ''
+    ): array {
+        if ($aktualKarton < 0 || $aktualPcs < 0) {
+            throw new \InvalidArgumentException('Jumlah fisik karton dan pcs tidak boleh negatif.');
+        }
+
+        $this->db->beginTransaction();
+        try {
+            $stock = $this->stokRepo->lockBranchStock($branchId, $productId);
+            if (!$stock) {
+                throw new \RuntimeException('Produk belum memiliki data stok di cabang ini.');
+            }
+
+            $isiPerKarton   = max(1, (int)$stock['isi_per_karton']);
+            $sistemTotalPcs = ((int)$stock['jml_karton'] * $isiPerKarton) + (int)$stock['jml_pcs'];
+            $aktualTotalPcs = ($aktualKarton * $isiPerKarton) + $aktualPcs;
+            $selisihPcs     = $aktualTotalPcs - $sistemTotalPcs;
+            $nilaiSelisih   = round(abs($selisihPcs) * (float)$stock['hpp_rata_rata'], 2);
+
+            $this->stokRepo->updateStock($branchId, $productId, $aktualKarton, $aktualPcs);
+
+            if ($selisihPcs !== 0 && $nilaiSelisih > 0 && $this->journalService instanceof JournalBridgeService) {
+                $ketNote = $catatan !== '' ? " ({$catatan})" : '';
+                if ($selisihPcs < 0) {
+                    // Shrinkage / barang kurang: Debit Beban Waste (5201), Kredit Persediaan (1201)
+                    $lines = [
+                        [
+                            'kode_akun'  => '5201',
+                            'debit'      => $nilaiSelisih,
+                            'kredit'     => 0.0,
+                            'keterangan' => "Selisih Kurang Stock Opname {$stock['sku']} ({$selisihPcs} pcs){$ketNote}",
+                        ],
+                        [
+                            'kode_akun'  => '1201',
+                            'debit'      => 0.0,
+                            'kredit'     => $nilaiSelisih,
+                            'keterangan' => "Penyesuaian Persediaan Opname {$stock['sku']}",
+                        ],
+                    ];
+                } else {
+                    // Surplus / barang lebih: Debit Persediaan (1201), Kredit Koreksi Waste (5201)
+                    $lines = [
+                        [
+                            'kode_akun'  => '1201',
+                            'debit'      => $nilaiSelisih,
+                            'kredit'     => 0.0,
+                            'keterangan' => "Selisih Lebih Stock Opname {$stock['sku']} (+{$selisihPcs} pcs){$ketNote}",
+                        ],
+                        [
+                            'kode_akun'  => '5201',
+                            'debit'      => 0.0,
+                            'kredit'     => $nilaiSelisih,
+                            'keterangan' => "Koreksi Surplus Opname {$stock['sku']}",
+                        ],
+                    ];
+                }
+                $this->journalService->postBalanced($branchId, 'PENYESUAIAN', (int)$stock['id'], $lines);
+            }
+
+            $this->auditService->log($userId, $branchId, 'STOCK_OPNAME', 'stok_cabang', (int)$stock['id'], [
+                'sku'           => $stock['sku'],
+                'sistem_pcs'    => $sistemTotalPcs,
+                'aktual_pcs'    => $aktualTotalPcs,
+                'selisih_pcs'   => $selisihPcs,
+                'nilai_selisih' => $nilaiSelisih,
+                'catatan'       => $catatan,
+            ]);
+
+            $this->db->commit();
+            return [
+                'sku'           => $stock['sku'],
+                'nama_produk'   => $stock['nama_produk'],
+                'selisih_pcs'   => $selisihPcs,
+                'nilai_selisih' => $nilaiSelisih,
+            ];
         } catch (\Throwable $e) {
             if ($this->db->inTransaction()) {
                 $this->db->rollBack();

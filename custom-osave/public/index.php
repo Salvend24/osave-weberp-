@@ -54,10 +54,10 @@ $jurnalRepo    = new JurnalRepository($dbOsave);
 
 $auditService     = new AuditLogService($dbOsave, $dbCore);
 $journalService   = new JournalBridgeService($jurnalRepo, $dbCore);
-$checkoutService  = new CheckoutService($dbOsave, $stokRepo, $trxRepo, $journalService, $auditService, (float)$config['ppn_rate']);
+$checkoutService  = new CheckoutService($dbOsave, $stokRepo, $trxRepo, $journalService, $auditService, (float)$config['ppn_rate'], $dbCore);
 $returnService    = new ReturnService($dbOsave, $stokRepo, $journalService, $auditService, (float)$config['retur_limit_kasir']);
-$threeWayService  = new ThreeWayMatchService($dbOsave, $stokRepo, $journalService, $auditService, (float)$config['po_approval_limit']);
-$replenishService = new ReplenishmentService($dbOsave, $stokRepo, $auditService);
+$threeWayService  = new ThreeWayMatchService($dbOsave, $stokRepo, $journalService, $auditService, (float)$config['po_approval_limit'], $dbCore);
+$replenishService = new ReplenishmentService($dbOsave, $stokRepo, $auditService, $journalService);
 
 $authCtrl      = new AuthController($dbOsave, $trxRepo, $auditService, $config);
 $posCtrl       = new PosController($stokRepo, $trxRepo, $checkoutService, $config);
@@ -95,6 +95,7 @@ match ($route) {
     'gudang'            => $gudangCtrl->index(),
     'transfer_create'   => $method === 'POST' ? $gudangCtrl->createTransfer() : $gudangCtrl->index(),
     'transfer_receive'  => $method === 'POST' ? $gudangCtrl->receiveTransfer() : $gudangCtrl->index(),
+    'stock_opname'      => $method === 'POST' ? $gudangCtrl->stockOpname() : $gudangCtrl->index(),
 
     'hr'                => $hrCtrl->index(),
     'hr_clock_in'       => $method === 'POST' ? $hrCtrl->clockIn() : $hrCtrl->index(),

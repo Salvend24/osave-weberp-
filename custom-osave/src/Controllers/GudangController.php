@@ -31,8 +31,10 @@ class GudangController
         $alerts       = $this->stokRepo->getReplenishmentAlerts();
         $transfers    = $this->stokRepo->getTransfers($branchFilter);
 
-        $stores   = $this->db->query("SELECT * FROM cabang WHERE tipe = 'TOKO' AND aktif = 1")->fetchAll();
-        $products = $this->stokRepo->getProductsWithBranchStock(1); // Stok DC
+        $stores         = $this->db->query("SELECT * FROM cabang WHERE tipe = 'TOKO' AND aktif = 1")->fetchAll();
+        $products       = $this->stokRepo->getProductsWithBranchStock(1); // Stok DC
+        $activeBranchId = BranchScopeMiddleware::activeBranchId();
+        $opnameProducts = $this->stokRepo->getProductsWithBranchStock($activeBranchId);
 
         $pageTitle = 'Manajemen Gudang (DC), Auto-Replenishment & Transfer Stok';
         $config    = $this->config;
@@ -70,6 +72,42 @@ class GudangController
             $transferId = (int)($_POST['id_transfer'] ?? 0);
             $this->replenishService->confirmReceiveTransfer($transferId, $user['id'], $branchId);
             $_SESSION['flash_success'] = "Transfer Stok #{$transferId} telah DITERIMA dan stok cabang otomatis bertambah.";
+        } catch (\Throwable $e) {
+            $_SESSION['flash_error'] = $e->getMessage();
+        }
+        header('Location: ' . $this->config['base_url'] . '/index.php?route=gudang');
+        exit;
+    }
+
+    public function stockOpname(): void
+    {
+        AuthMiddleware::requireLogin($this->config['base_url']);
+        RbacMiddleware::requirePermission(['opname_dc', 'opname_toko'], $this->config['base_url']);
+
+        $user     = AuthMiddleware::user();
+        $branchId = BranchScopeMiddleware::activeBranchId();
+        try {
+            $productId    = (int)($_POST['id_produk'] ?? 0);
+            $aktualKarton = (int)($_POST['aktual_karton'] ?? 0);
+            $aktualPcs    = (int)($_POST['aktual_pcs'] ?? 0);
+            $catatan      = trim((string)($_POST['catatan'] ?? 'Stock Opname berkala'));
+
+            $res = $this->replenishService->recordStockOpname(
+                $branchId,
+                $user['id'],
+                $productId,
+                $aktualKarton,
+                $aktualPcs,
+                $catatan
+            );
+            $selisih = $res['selisih_pcs'];
+            if ($selisih === 0) {
+                $_SESSION['flash_success'] = "Stock Opname {$res['nama_produk']} COCOK (selisih 0 pcs).";
+            } else {
+                $tanda = $selisih > 0 ? "+{$selisih}" : (string)$selisih;
+                $_SESSION['flash_success'] = "Stock Opname {$res['nama_produk']} tersimpan! Selisih {$tanda} pcs (Rp " .
+                    number_format($res['nilai_selisih'], 0, ',', '.') . ") telah disesuaikan & dijurnal ke Buku Besar + webERP Core.";
+            }
         } catch (\Throwable $e) {
             $_SESSION['flash_error'] = $e->getMessage();
         }

@@ -16,7 +16,8 @@ class ThreeWayMatchService
         private StokRepository $stokRepo,
         private JournalBridgeService $journalService,
         private AuditLogService $auditService,
-        private float $poApprovalLimit = 10000000.00
+        private float $poApprovalLimit = 10000000.00,
+        private ?PDO $dbCore = null
     ) {}
 
     public function createPurchaseOrder(
@@ -94,6 +95,7 @@ class ThreeWayMatchService
             ]);
 
             $this->db->commit();
+            $this->mirrorPoToWebErpCore($supplierId, $noPo, $status, $validItems);
             return ['id' => $poId, 'no_po' => $noPo, 'status' => $status, 'total' => $totalNilai];
         } catch (\Throwable $e) {
             if ($this->db->inTransaction()) {
@@ -115,6 +117,7 @@ class ThreeWayMatchService
             throw new \RuntimeException('PO tidak ditemukan atau sudah diproses sebelumnya.');
         }
         $this->auditService->log($ownerId, 1, 'APPROVE_PO_BESAR', 'pesanan_pembelian', $poId);
+        $this->mirrorPoStatusToWebErpCore($poId, 'Authorised');
     }
 
     /**
@@ -188,6 +191,7 @@ class ThreeWayMatchService
             ]);
 
             $this->db->commit();
+            $this->mirrorPoStatusToWebErpCore($poId, 'Completed', $receivedItems);
             return ['id' => $grId, 'no_terima' => $noTerima];
         } catch (\Throwable $e) {
             if ($this->db->inTransaction()) {
@@ -320,6 +324,17 @@ class ThreeWayMatchService
             ]);
 
             $this->db->commit();
+            if ($isMatch) {
+                $this->mirrorSuppInvoiceToWebErpCore(
+                    $fakturId,
+                    (int)$po['id_pemasok'],
+                    $noFakturPemasok,
+                    $jatuhTempo,
+                    $nilaiTagihan,
+                    $ppnMasukan,
+                    (string)$po['no_po']
+                );
+            }
             return ['id' => $fakturId, 'status' => $status, 'catatan' => $catatan];
         } catch (\Throwable $e) {
             if ($this->db->inTransaction()) {
@@ -374,11 +389,176 @@ class ThreeWayMatchService
             ]);
 
             $this->db->commit();
+            $this->mirrorSuppPaymentToWebErpCore($fakturId);
         } catch (\Throwable $e) {
             if ($this->db->inTransaction()) {
                 $this->db->rollBack();
             }
             throw $e;
+        }
+    }
+
+    /**
+     * Mirror Purchase Order ke tabel SCM webERP Core (purchorders & purchorderdetails).
+     */
+    private function mirrorPoToWebErpCore(int $supplierId, string $noPo, string $status, array $validItems): void
+    {
+        if (!$this->dbCore instanceof PDO) {
+            return;
+        }
+        try {
+            $stmtSup = $this->db->prepare("SELECT kode, tempo_hari FROM pemasok WHERE id = :id");
+            $stmtSup->execute([':id' => $supplierId]);
+            $sup = $stmtSup->fetch();
+            if (!$sup) {
+                return;
+            }
+
+            $coreStatus = ($status === 'MENUNGGU_PERSETUJUAN') ? 'Pending' : 'Authorised';
+            $stmtPo = $this->dbCore->prepare("
+                INSERT INTO purchorders
+                    (supplierno, comments, orddate, rate, allowprint, initiator, intostocklocation, deladd1, realorderno, deliverydate, status, stat_comment, paymentterms)
+                VALUES
+                    (:sup, :comments, NOW(), 1, 1, 'admin', 'DCBKS', 'Gudang Pusat DC Bekasi', :realno, DATE_ADD(CURDATE(), INTERVAL 3 DAY), :status, :stat, :terms)
+            ");
+            $stmtPo->execute([
+                ':sup'      => $sup['kode'],
+                ':comments' => "PO O!Save {$noPo}",
+                ':realno'   => mb_substr($noPo, 0, 16),
+                ':status'   => $coreStatus,
+                ':stat'     => "Dibuat dari modul Procurement O!Save ({$status})",
+                ':terms'    => (string)$sup['tempo_hari'],
+            ]);
+            $coreOrderNo = (int)$this->dbCore->lastInsertId();
+
+            $stmtProd = $this->db->prepare("SELECT sku, nama_produk, hpp_rata_rata FROM produk WHERE id = :id");
+            $stmtDet  = $this->dbCore->prepare("
+                INSERT INTO purchorderdetails
+                    (orderno, itemcode, deliverydate, itemdescription, glcode, unitprice, actprice, stdcostunit, quantityord, suppliersunit, conversionfactor)
+                VALUES
+                    (:ord, :sku, DATE_ADD(CURDATE(), INTERVAL 3 DAY), :desc, '1460', :price, :price2, :std, :qty, 'KARTON', 1)
+            ");
+            foreach ($validItems as $vi) {
+                $stmtProd->execute([':id' => $vi['id_produk']]);
+                $prod = $stmtProd->fetch();
+                if (!$prod) {
+                    continue;
+                }
+                $stmtDet->execute([
+                    ':ord'    => $coreOrderNo,
+                    ':sku'    => $prod['sku'],
+                    ':desc'   => mb_substr($prod['nama_produk'], 0, 100),
+                    ':price'  => $vi['harga_beli_karton'],
+                    ':price2' => $vi['harga_beli_karton'],
+                    ':std'    => $prod['hpp_rata_rata'],
+                    ':qty'    => $vi['jml_pesan_karton'],
+                ]);
+            }
+        } catch (\Throwable $e) {
+            error_log('[ThreeWayMatchService->osave_core.purchorders] ' . $e->getMessage());
+        }
+    }
+
+    private function mirrorPoStatusToWebErpCore(int $poId, string $coreStatus, array $receivedItems = []): void
+    {
+        if (!$this->dbCore instanceof PDO) {
+            return;
+        }
+        try {
+            $stmt = $this->db->prepare("SELECT no_po FROM pesanan_pembelian WHERE id = :id");
+            $stmt->execute([':id' => $poId]);
+            $noPo = (string)$stmt->fetchColumn();
+            if ($noPo === '') {
+                return;
+            }
+            $realNo = mb_substr($noPo, 0, 16);
+            $this->dbCore->prepare("UPDATE purchorders SET status = :st WHERE realorderno = :no")
+                ->execute([':st' => $coreStatus, ':no' => $realNo]);
+
+            if (!empty($receivedItems)) {
+                $stmtOrd = $this->dbCore->prepare("SELECT orderno FROM purchorders WHERE realorderno = :no ORDER BY orderno DESC LIMIT 1");
+                $stmtOrd->execute([':no' => $realNo]);
+                $coreOrderNo = (int)$stmtOrd->fetchColumn();
+                if ($coreOrderNo > 0) {
+                    $stmtSku = $this->db->prepare("SELECT sku FROM produk WHERE id = :id");
+                    $stmtUpd = $this->dbCore->prepare("
+                        UPDATE purchorderdetails
+                        SET quantityrecd = quantityrecd + :qty, completed = 1
+                        WHERE orderno = :ord AND itemcode = :sku
+                    ");
+                    foreach ($receivedItems as $it) {
+                        $pid = (int)($it['id_produk'] ?? 0);
+                        $qty = (int)($it['jml_aktual_karton'] ?? 0);
+                        if ($pid > 0 && $qty > 0) {
+                            $stmtSku->execute([':id' => $pid]);
+                            $sku = (string)$stmtSku->fetchColumn();
+                            if ($sku !== '') {
+                                $stmtUpd->execute([':qty' => $qty, ':ord' => $coreOrderNo, ':sku' => $sku]);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('[ThreeWayMatchService->osave_core.purchorders.status] ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * Mirror Faktur Pembelian (AP) yang lolos 3-Way Matching ke osave_core.supptrans (type 20).
+     */
+    private function mirrorSuppInvoiceToWebErpCore(
+        int $fakturId,
+        int $supplierId,
+        string $noFakturPemasok,
+        string $jatuhTempo,
+        float $nilaiTagihan,
+        float $ppnMasukan,
+        string $noPo
+    ): void {
+        if (!$this->dbCore instanceof PDO) {
+            return;
+        }
+        try {
+            $stmtSup = $this->db->prepare("SELECT kode FROM pemasok WHERE id = :id");
+            $stmtSup->execute([':id' => $supplierId]);
+            $supKode = (string)$stmtSup->fetchColumn();
+            if ($supKode === '') {
+                return;
+            }
+            $stmt = $this->dbCore->prepare("
+                INSERT INTO supptrans
+                    (transno, type, supplierno, suppreference, trandate, duedate, inputdate, settled, rate, ovamount, ovgst, transtext, hold)
+                VALUES
+                    (:transno, 20, :sup, :ref, CURDATE(), :due, NOW(), 0, 1, :amt, :gst, :txt, 0)
+            ");
+            $stmt->execute([
+                ':transno' => $fakturId,
+                ':sup'     => $supKode,
+                ':ref'     => mb_substr($noFakturPemasok, 0, 20),
+                ':due'     => $jatuhTempo,
+                ':amt'     => $nilaiTagihan,
+                ':gst'     => $ppnMasukan,
+                ':txt'     => "3-Way Match OK ({$noPo})",
+            ]);
+        } catch (\Throwable $e) {
+            error_log('[ThreeWayMatchService->osave_core.supptrans] ' . $e->getMessage());
+        }
+    }
+
+    private function mirrorSuppPaymentToWebErpCore(int $fakturId): void
+    {
+        if (!$this->dbCore instanceof PDO) {
+            return;
+        }
+        try {
+            $this->dbCore->prepare("
+                UPDATE supptrans
+                SET settled = 1, alloc = (ovamount + ovgst)
+                WHERE type = 20 AND transno = :fid
+            ")->execute([':fid' => $fakturId]);
+        } catch (\Throwable $e) {
+            error_log('[ThreeWayMatchService->osave_core.supptrans.pay] ' . $e->getMessage());
         }
     }
 }

@@ -52,7 +52,26 @@ class TransaksiRepository
         ");
         $stmt->execute([':shift' => $shiftId]);
         $penjualanTunai = (float)$stmt->fetchColumn();
-        return $kasAwal + $penjualanTunai;
+
+        // Kurangi pengembalian uang tunai (retur tanpa struk) pada shift kasir yang sedang berjalan
+        $totalRefund = 0.0;
+        $stmtShift = $this->db->prepare("SELECT id_cabang, id_kasir, waktu_buka FROM shift_kasir WHERE id = :shift");
+        $stmtShift->execute([':shift' => $shiftId]);
+        $shiftRow = $stmtShift->fetch();
+        if ($shiftRow) {
+            $stmtRetur = $this->db->prepare("
+                SELECT COALESCE(SUM(nilai_refund), 0) FROM retur_barang
+                WHERE id_cabang = :cabang AND id_kasir = :kasir AND dibuat_pada >= :waktu_buka
+            ");
+            $stmtRetur->execute([
+                ':cabang'     => (int)$shiftRow['id_cabang'],
+                ':kasir'      => (int)$shiftRow['id_kasir'],
+                ':waktu_buka' => $shiftRow['waktu_buka'],
+            ]);
+            $totalRefund = (float)$stmtRetur->fetchColumn();
+        }
+
+        return round($kasAwal + $penjualanTunai - $totalRefund, 2);
     }
 
     public function insertPosTransaction(array $data): int

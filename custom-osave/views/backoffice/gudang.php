@@ -88,6 +88,44 @@ $user    = AuthMiddleware::user();
     </div>
 </div>
 
+<!-- Stock Opname Cabang / DC -->
+<?php if (RbacMiddleware::hasAnyPermission(['opname_dc', 'opname_toko'])): ?>
+<div class="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-xs mb-6">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div>
+            <h2 class="font-bold text-sm text-amber-800">Stock Opname Fisik — <?= htmlspecialchars($user['kode_cabang'] . ' · ' . $user['nama_cabang']) ?></h2>
+            <p class="text-[11px] text-slate-500">Sesuaikan stok sistem dengan hasil hitung fisik rak/gudang. Selisih otomatis tercatat ke Jurnal Penyesuaian (5201/1201), Audit Log, dan webERP Core.</p>
+        </div>
+    </div>
+    <form method="POST" action="<?= $baseUrl ?>/index.php?route=stock_opname" class="grid md:grid-cols-12 gap-3 text-xs items-end">
+        <?= CsrfMiddleware::field() ?>
+        <div class="md:col-span-4">
+            <label class="block font-bold text-slate-600 mb-1">Produk di Lokasi Ini</label>
+            <select name="id_produk" required class="w-full border border-slate-300 rounded-xl px-3 py-2.5 bg-slate-50">
+                <?php foreach ($opnameProducts as $op): ?>
+                    <option value="<?= (int)$op['id'] ?>"><?= htmlspecialchars($op['sku'] . ' - ' . $op['nama_produk']) ?> (Sistem: <?= (int)$op['jml_karton'] ?> ktn, <?= (int)$op['jml_pcs'] ?> pcs)</option>
+                <?php endforeach; ?>
+            </select>
+        </div>
+        <div class="md:col-span-2">
+            <label class="block font-bold text-slate-600 mb-1">Fisik Karton</label>
+            <input type="number" name="aktual_karton" value="0" min="0" required class="w-full border border-slate-300 rounded-xl px-3 py-2 bg-slate-50">
+        </div>
+        <div class="md:col-span-2">
+            <label class="block font-bold text-slate-600 mb-1">Fisik Eceran (Pcs)</label>
+            <input type="number" name="aktual_pcs" value="0" min="0" required class="w-full border border-slate-300 rounded-xl px-3 py-2 bg-slate-50">
+        </div>
+        <div class="md:col-span-2">
+            <label class="block font-bold text-slate-600 mb-1">Catatan</label>
+            <input type="text" name="catatan" placeholder="Misal: Opname harian" class="w-full border border-slate-300 rounded-xl px-3 py-2 bg-slate-50">
+        </div>
+        <div class="md:col-span-2">
+            <button type="submit" class="w-full bg-amber-600 hover:bg-amber-700 text-white font-bold py-2.5 rounded-xl transition">Simpan Opname</button>
+        </div>
+    </form>
+</div>
+<?php endif; ?>
+
 <!-- Stok Multi-Cabang FEFO -->
 <div class="bg-white rounded-2xl border border-slate-200/80 shadow-xs overflow-hidden">
     <div class="px-5 py-4 border-b border-slate-100 font-bold text-sm text-slate-900">Persediaan Stok Multi-Cabang (Urutan FEFO — Kedaluwarsa Terdekat)</div>

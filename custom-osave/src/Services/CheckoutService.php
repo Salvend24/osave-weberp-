@@ -23,7 +23,8 @@ class CheckoutService
         private TransaksiRepository $trxRepo,
         private JournalBridgeService $journalService,
         private AuditLogService $auditService,
-        private float $ppnRate = 0.11
+        private float $ppnRate = 0.11,
+        private ?PDO $dbCore = null
     ) {}
 
     /**
@@ -139,11 +140,12 @@ class CheckoutService
             $noFaktur = null;
             if ($isB2b) {
                 $noFaktur = 'INV-B2B-' . date('Ymd') . '-' . str_pad((string)$trxId, 4, '0', STR_PAD_LEFT);
+                $namaCust = $namaPelanggan !== '' ? $namaPelanggan : 'Pelanggan Grosir B2B';
                 $this->trxRepo->insertSalesInvoice([
                     ':no_faktur'      => $noFaktur,
                     ':id_cabang'      => $branchId,
                     ':id_transaksi'   => $trxId,
-                    ':nama_pelanggan' => $namaPelanggan !== '' ? $namaPelanggan : 'Pelanggan Grosir B2B',
+                    ':nama_pelanggan' => $namaCust,
                     ':npwp_pelanggan' => $npwpPelanggan !== '' ? $npwpPelanggan : null,
                     ':subtotal'       => $subtotalBelanja,
                     ':ppn_keluaran'   => $ppnKeluaran,
@@ -152,6 +154,15 @@ class CheckoutService
                     ':jatuh_tempo'    => date('Y-m-d'),
                     ':dibuat_oleh'    => $kasirId,
                 ]);
+                $this->mirrorSalesInvoiceToWebErpCore(
+                    $trxId,
+                    $noFaktur,
+                    $namaCust,
+                    $npwpPelanggan,
+                    $subtotalBelanja,
+                    $ppnKeluaran,
+                    $totalAkhir
+                );
             }
 
             // Posting Jurnal Otomatis (Kas, Pendapatan, PPN Keluaran jika B2B, HPP, Persediaan)
@@ -221,6 +232,71 @@ class CheckoutService
                 $this->db->rollBack();
             }
             throw $e;
+        }
+    }
+
+    /**
+     * Mirror Faktur Penjualan B2B ke tabel AR/Customer (debtortrans) di webERP Core (osave_core)
+     * agar transaksi B2B dari POS terhubung ke modul Customer/CRM & Receivables webERP.
+     */
+    private function mirrorSalesInvoiceToWebErpCore(
+        int $trxId,
+        string $noFaktur,
+        string $namaPelanggan,
+        string $npwpPelanggan,
+        float $subtotal,
+        float $ppnKeluaran,
+        float $totalAkhir
+    ): void {
+        if (!$this->dbCore instanceof PDO) {
+            return;
+        }
+        try {
+            // Cocokkan pelanggan B2B di debtorsmaster, atau gunakan default CUSTB2B01
+            $stmtCust = $this->dbCore->prepare("
+                SELECT d.debtorno, COALESCE(cb.branchcode, 'STR01') AS branchcode
+                FROM debtorsmaster d
+                LEFT JOIN custbranch cb ON cb.debtorno = d.debtorno
+                WHERE LOWER(d.name) LIKE :q OR d.debtorno = 'CUSTB2B01'
+                ORDER BY (LOWER(d.name) LIKE :q2) DESC
+                LIMIT 1
+            ");
+            $like = '%' . mb_strtolower($namaPelanggan) . '%';
+            $stmtCust->execute([':q' => $like, ':q2' => $like]);
+            $cust = $stmtCust->fetch();
+            if (!$cust) {
+                return;
+            }
+
+            $stmtPer = $this->dbCore->query("
+                SELECT periodno FROM periods
+                WHERE lastdate_in_period >= CURDATE()
+                ORDER BY lastdate_in_period ASC
+                LIMIT 1
+            ");
+            $periodRow = $stmtPer->fetch();
+            $periodNo  = $periodRow ? (int)$periodRow['periodno'] : 0;
+
+            $invText = "Faktur B2B O!Save: {$namaPelanggan}" . ($npwpPelanggan !== '' ? " (NPWP: {$npwpPelanggan})" : '');
+            $stmtIns = $this->dbCore->prepare("
+                INSERT INTO debtortrans
+                    (transno, type, debtorno, branchcode, trandate, inputdate, prd, settled, reference, tpe, rate, ovamount, ovgst, alloc, invtext, shipvia, salesperson)
+                VALUES
+                    (:transno, 10, :debtorno, :branchcode, CURDATE(), NOW(), :prd, 1, :ref, 'B2', 1, :ovamount, :ovgst, :alloc, :invtext, 1, 'OSV1')
+            ");
+            $stmtIns->execute([
+                ':transno'    => $trxId,
+                ':debtorno'   => $cust['debtorno'],
+                ':branchcode' => $cust['branchcode'],
+                ':prd'        => $periodNo,
+                ':ref'        => mb_substr($noFaktur, 0, 50),
+                ':ovamount'   => $subtotal,
+                ':ovgst'      => $ppnKeluaran,
+                ':alloc'      => $totalAkhir,
+                ':invtext'    => $invText,
+            ]);
+        } catch (\Throwable $e) {
+            error_log('[CheckoutService->osave_core.debtortrans] ' . $e->getMessage());
         }
     }
 }
